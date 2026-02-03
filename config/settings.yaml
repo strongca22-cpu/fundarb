@@ -1,0 +1,130 @@
+# Funding Rate Arbitrage Bot - Configuration
+# See docs/funding_arb_master_plan_v2.md for full strategy details
+#
+# Created: 2026-02-03
+# Modified: 2026-02-03
+
+# ---------------------------------------------------------------------------
+# Exchange credentials (use env vars in production, never commit secrets)
+# ---------------------------------------------------------------------------
+exchanges:
+  coinbase:
+    api_key: ${COINBASE_API_KEY}
+    api_secret: ${COINBASE_API_SECRET}
+    sandbox: true
+
+  hyperliquid:
+    api_key: ${HYPERLIQUID_API_KEY}
+    api_secret: ${HYPERLIQUID_API_SECRET}
+    wallet_address: ${HYPERLIQUID_WALLET}
+    testnet: true
+
+# ---------------------------------------------------------------------------
+# Portfolio allocation (70/30 model)
+# ---------------------------------------------------------------------------
+portfolio:
+  hedge_ratio: 0.70        # Fraction hedged (spot + short perp)
+  unhedged_ratio: 0.30     # Fraction unhedged (spot only)
+
+  # Per-asset target allocations (must sum to 1.0)
+  allocations:
+    BTC: 1.0               # Phase 1 - BTC only
+    # ETH: 0.0             # Phase 2 - uncomment and rebalance
+    # SOL: 0.0             # Phase 3 - uncomment and rebalance
+
+  # Maximum allocation per asset
+  max_allocation:
+    BTC: 0.70
+    ETH: 0.40
+    SOL: 0.20
+    default: 0.15
+
+# ---------------------------------------------------------------------------
+# Funding rate thresholds
+# ---------------------------------------------------------------------------
+funding:
+  # Minimum average funding rate (per 8hr) to enter a position
+  min_entry:
+    BTC: 0.00005            # 0.005%
+    ETH: 0.00005            # 0.005%
+    SOL: 0.00008            # 0.008%
+
+  # Sustained negative funding triggers exit
+  exit_trigger:
+    BTC:
+      rate: -0.0001         # -0.01%
+      duration_hours: 48
+    ETH:
+      rate: -0.0001         # -0.01%
+      duration_hours: 48
+    SOL:
+      rate: -0.00015        # -0.015%
+      duration_hours: 24
+
+  # Polling interval for funding rate checks
+  poll_interval_seconds: 300   # 5 minutes
+
+# ---------------------------------------------------------------------------
+# Rebalancing
+# ---------------------------------------------------------------------------
+rebalancing:
+  asset_drift_threshold: 0.05       # 5% drift from target allocation
+  hedge_drift_threshold: 0.10       # 10% drift from 70/30 ratio
+  max_single_asset_pct: 0.70        # No single asset >70%
+  check_interval_seconds: 3600      # 1 hour
+
+# ---------------------------------------------------------------------------
+# Risk management
+# ---------------------------------------------------------------------------
+risk:
+  max_leverage: 1.0                 # No leverage on perp side
+  max_position_usd:
+    BTC: null                       # No limit (foundation asset)
+    ETH: 50000
+    SOL: 25000
+    default: 15000
+  min_margin_ratio: 0.20            # Maintain 20%+ margin on HL
+
+# ---------------------------------------------------------------------------
+# Monitoring & alerts
+# ---------------------------------------------------------------------------
+monitoring:
+  # Alerting channels
+  alerts:
+    telegram:
+      enabled: false
+      bot_token: ${TELEGRAM_BOT_TOKEN}
+      chat_id: ${TELEGRAM_CHAT_ID}
+    discord:
+      enabled: false
+      webhook_url: ${DISCORD_WEBHOOK_URL}
+
+  # What to alert on
+  triggers:
+    funding_negative: true
+    hedge_drift: true
+    margin_low: true
+    rebalance_needed: true
+    daily_summary: true
+
+  # Dashboard / reporting
+  dashboard:
+    enabled: true
+    port: 8080
+
+# ---------------------------------------------------------------------------
+# Data storage
+# ---------------------------------------------------------------------------
+data:
+  base_dir: data/
+  funding_rates_dir: data/funding_rates/
+  positions_dir: data/positions/
+  logs_dir: data/logs/
+  log_level: INFO
+
+# ---------------------------------------------------------------------------
+# Monthly contributions
+# ---------------------------------------------------------------------------
+contributions:
+  monthly_amount_usd: 200
+  # Split follows portfolio allocations and hedge_ratio

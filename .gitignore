@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Environment / secrets
+.env
+*.secret
+
+# Data files (keep structure, ignore contents)
+data/funding_rates/*.csv
+data/positions/*.json
+data/logs/*.log
+
+# IDE
+.vscode/
+.idea/
