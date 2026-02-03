@@ -61,6 +61,9 @@ class AllocationManager:
             k: Decimal(str(v))
             for k, v in config["portfolio"]["allocations"].items()
         }
+        self.max_allocation: dict[str, Decimal] = {}
+        for k, v in config["portfolio"].get("max_allocation", {}).items():
+            self.max_allocation[k] = Decimal(str(v))
 
     def get_status(self, positions: dict) -> list[AllocationStatus]:
         """Compute allocation status for all assets.
@@ -71,7 +74,27 @@ class AllocationManager:
         Returns:
             List of AllocationStatus, one per asset.
         """
-        raise NotImplementedError
+        # Calculate total portfolio value
+        total_value = Decimal("0")
+        for pos in positions.values():
+            total_value += pos.total_value_usd
+
+        results = []
+        for symbol, target_pct in self.targets.items():
+            pos = positions.get(symbol)
+            value_usd = pos.total_value_usd if pos else Decimal("0")
+            actual_pct = (value_usd / total_value) if total_value > 0 else Decimal("0")
+            drift_pct = actual_pct - target_pct
+
+            results.append(AllocationStatus(
+                symbol=symbol,
+                target_pct=target_pct,
+                actual_pct=actual_pct,
+                drift_pct=drift_pct,
+                value_usd=value_usd,
+            ))
+
+        return results
 
     def validate_allocation(self, symbol: str, proposed_pct: Decimal) -> bool:
         """Check if a proposed allocation is within limits.
@@ -83,4 +106,14 @@ class AllocationManager:
         Returns:
             True if within configured max_allocation limit.
         """
-        raise NotImplementedError
+        max_pct = self.max_allocation.get(
+            symbol,
+            self.max_allocation.get("default", Decimal("0.15"))
+        )
+        if proposed_pct > max_pct:
+            logger.warning(
+                "%s proposed allocation %.1f%% exceeds max %.1f%%",
+                symbol, proposed_pct * 100, max_pct * 100,
+            )
+            return False
+        return True

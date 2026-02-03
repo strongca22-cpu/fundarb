@@ -26,7 +26,7 @@ Data Sources:
 # Standard library imports
 import logging
 from decimal import Decimal
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 
 logger = logging.getLogger(__name__)
@@ -46,7 +46,7 @@ class RiskReport:
     margin_ratio: Decimal
     leverage: Decimal
     largest_position_pct: Decimal
-    warnings: list[str]
+    warnings: list[str] = field(default_factory=list)
 
 
 class RiskManager:
@@ -61,15 +61,26 @@ class RiskManager:
         - Emit alerts at warning/critical levels
     """
 
-    def __init__(self, config: dict):
+    def __init__(self, config: dict, hyperliquid=None, position_tracker=None):
         """Initialize risk manager.
 
         Args:
             config: Parsed settings.yaml config dict.
+            hyperliquid: HyperliquidClient instance (for margin data).
+            position_tracker: PositionTracker instance.
         """
         self.config = config
+        self.hyperliquid = hyperliquid
+        self.position_tracker = position_tracker
         self.max_leverage = Decimal(str(config["risk"]["max_leverage"]))
         self.min_margin_ratio = Decimal(str(config["risk"]["min_margin_ratio"]))
+        self.max_position_usd: dict[str, Decimal] = {}
+        for k, v in config["risk"].get("max_position_usd", {}).items():
+            if v is not None:
+                self.max_position_usd[k] = Decimal(str(v))
+        self.max_single_asset_pct = Decimal(
+            str(config.get("rebalancing", {}).get("max_single_asset_pct", 0.70))
+        )
 
     async def assess(self) -> RiskReport:
         """Run a full risk assessment of the portfolio.
@@ -77,7 +88,85 @@ class RiskManager:
         Returns:
             RiskReport with current level and any warnings.
         """
-        raise NotImplementedError
+        warnings = []
+        level = RiskLevel.OK
+
+        # Get margin ratio from Hyperliquid
+        margin_ratio = Decimal("1")
+        if self.hyperliquid:
+            try:
+                margin_ratio = await self.hyperliquid.get_margin_ratio()
+            except Exception as e:
+                warnings.append(f"Failed to get margin ratio: {e}")
+                level = RiskLevel.WARNING
+
+        # Check margin thresholds
+        if margin_ratio < self.min_margin_ratio:
+            warnings.append(
+                f"Margin ratio {margin_ratio:.2%} below minimum {self.min_margin_ratio:.2%}"
+            )
+            level = RiskLevel.CRITICAL
+        elif margin_ratio < self.min_margin_ratio * Decimal("1.5"):
+            warnings.append(
+                f"Margin ratio {margin_ratio:.2%} approaching minimum"
+            )
+            if level == RiskLevel.OK:
+                level = RiskLevel.WARNING
+
+        # Analyze positions
+        leverage = Decimal("0")
+        largest_pct = Decimal("0")
+        positions = {}
+
+        if self.position_tracker:
+            positions = self.position_tracker.positions
+
+        total_value = sum(p.total_value_usd for p in positions.values()) if positions else Decimal("0")
+        total_perp_notional = sum(p.perp_notional_usd for p in positions.values()) if positions else Decimal("0")
+
+        # Calculate leverage (perp notional / total equity)
+        if total_value > 0:
+            leverage = total_perp_notional / total_value
+
+        if leverage > self.max_leverage:
+            warnings.append(
+                f"Leverage {leverage:.2f}x exceeds max {self.max_leverage:.2f}x"
+            )
+            level = RiskLevel.CRITICAL
+
+        # Check position sizes and concentration
+        for symbol, pos in positions.items():
+            # Check absolute position limit
+            max_usd = self.max_position_usd.get(
+                symbol,
+                self.max_position_usd.get("default")
+            )
+            if max_usd and pos.total_value_usd > max_usd:
+                warnings.append(
+                    f"{symbol} position ${pos.total_value_usd} exceeds max ${max_usd}"
+                )
+                if level == RiskLevel.OK:
+                    level = RiskLevel.WARNING
+
+            # Check concentration
+            if total_value > 0:
+                pct = pos.total_value_usd / total_value
+                if pct > largest_pct:
+                    largest_pct = pct
+                if pct > self.max_single_asset_pct:
+                    warnings.append(
+                        f"{symbol} concentration {pct:.1%} exceeds max {self.max_single_asset_pct:.1%}"
+                    )
+                    if level == RiskLevel.OK:
+                        level = RiskLevel.WARNING
+
+        return RiskReport(
+            level=level,
+            margin_ratio=margin_ratio,
+            leverage=leverage,
+            largest_position_pct=largest_pct,
+            warnings=warnings,
+        )
 
     def check_trade(self, symbol: str, notional_usd: Decimal) -> tuple[bool, str]:
         """Pre-trade risk check.
@@ -89,4 +178,24 @@ class RiskManager:
         Returns:
             Tuple of (allowed: bool, reason: str).
         """
-        raise NotImplementedError
+        # Check absolute position limit
+        max_usd = self.max_position_usd.get(
+            symbol,
+            self.max_position_usd.get("default")
+        )
+
+        if max_usd:
+            # Get current position size
+            current_pos = Decimal("0")
+            if self.position_tracker:
+                pos = self.position_tracker.positions.get(symbol)
+                if pos:
+                    current_pos = pos.total_value_usd
+
+            if current_pos + notional_usd > max_usd:
+                return (
+                    False,
+                    f"{symbol}: ${current_pos + notional_usd} would exceed max ${max_usd}",
+                )
+
+        return (True, "ok")

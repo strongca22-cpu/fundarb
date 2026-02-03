@@ -13,6 +13,7 @@ Modified: 2026-02-03
 
 Dependencies:
     - asyncio
+    - json (for snapshot persistence)
 
 Notes:
     - Persists snapshots to data/positions/ for recovery
@@ -26,10 +27,13 @@ Data Sources:
 """
 
 # Standard library imports
+import json
 import logging
 from decimal import Decimal
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, asdict
 from datetime import datetime
+from pathlib import Path
+from typing import Optional
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +66,63 @@ class PortfolioSnapshot:
     hyperliquid_margin_usd: Decimal = Decimal("0")
 
 
+def _decimal_serializer(obj):
+    """JSON serializer for Decimal and datetime objects."""
+    if isinstance(obj, Decimal):
+        return str(obj)
+    if isinstance(obj, datetime):
+        return obj.isoformat()
+    raise TypeError(f"Object of type {type(obj)} is not JSON serializable")
+
+
+def _snapshot_to_dict(snapshot: PortfolioSnapshot) -> dict:
+    """Convert a PortfolioSnapshot to a JSON-serializable dict."""
+    return {
+        "timestamp": snapshot.timestamp.isoformat(),
+        "positions": {
+            sym: {
+                "symbol": pos.symbol,
+                "spot_quantity": str(pos.spot_quantity),
+                "spot_value_usd": str(pos.spot_value_usd),
+                "perp_size": str(pos.perp_size),
+                "perp_notional_usd": str(pos.perp_notional_usd),
+                "perp_unrealized_pnl": str(pos.perp_unrealized_pnl),
+                "total_funding_earned": str(pos.total_funding_earned),
+                "net_delta_usd": str(pos.net_delta_usd),
+                "total_value_usd": str(pos.total_value_usd),
+            }
+            for sym, pos in snapshot.positions.items()
+        },
+        "total_value_usd": str(snapshot.total_value_usd),
+        "total_funding_earned": str(snapshot.total_funding_earned),
+        "hyperliquid_margin_usd": str(snapshot.hyperliquid_margin_usd),
+    }
+
+
+def _dict_to_snapshot(data: dict) -> PortfolioSnapshot:
+    """Reconstruct a PortfolioSnapshot from a dict (loaded from JSON)."""
+    positions = {}
+    for sym, pos_data in data.get("positions", {}).items():
+        positions[sym] = AssetPosition(
+            symbol=pos_data["symbol"],
+            spot_quantity=Decimal(pos_data["spot_quantity"]),
+            spot_value_usd=Decimal(pos_data["spot_value_usd"]),
+            perp_size=Decimal(pos_data["perp_size"]),
+            perp_notional_usd=Decimal(pos_data["perp_notional_usd"]),
+            perp_unrealized_pnl=Decimal(pos_data["perp_unrealized_pnl"]),
+            total_funding_earned=Decimal(pos_data["total_funding_earned"]),
+            net_delta_usd=Decimal(pos_data["net_delta_usd"]),
+            total_value_usd=Decimal(pos_data["total_value_usd"]),
+        )
+    return PortfolioSnapshot(
+        timestamp=datetime.fromisoformat(data["timestamp"]),
+        positions=positions,
+        total_value_usd=Decimal(data["total_value_usd"]),
+        total_funding_earned=Decimal(data["total_funding_earned"]),
+        hyperliquid_margin_usd=Decimal(data["hyperliquid_margin_usd"]),
+    )
+
+
 class PositionTracker:
     """Tracks and persists portfolio positions across exchanges.
 
@@ -72,14 +133,23 @@ class PositionTracker:
         - Persist periodic snapshots for recovery and reporting
     """
 
-    def __init__(self, config: dict):
+    def __init__(self, config: dict, coinbase=None, hyperliquid=None):
         """Initialize the position tracker.
 
         Args:
             config: Parsed settings.yaml config dict.
+            coinbase: CoinbaseClient instance.
+            hyperliquid: HyperliquidClient instance.
         """
         self.config = config
+        self.coinbase = coinbase
+        self.hyperliquid = hyperliquid
         self.positions: dict[str, AssetPosition] = {}
+        self._positions_dir = Path(config.get("data", {}).get("positions_dir", "data/positions"))
+        self._positions_dir.mkdir(parents=True, exist_ok=True)
+
+        # Track cumulative funding (persisted between snapshots)
+        self._cumulative_funding: dict[str, Decimal] = {}
 
     async def refresh(self) -> PortfolioSnapshot:
         """Refresh positions from all exchanges and return snapshot.
@@ -87,7 +157,100 @@ class PositionTracker:
         Returns:
             Current PortfolioSnapshot.
         """
-        raise NotImplementedError
+        now = datetime.utcnow()
+        tracked_symbols = list(self.config.get("portfolio", {}).get("allocations", {}).keys())
+        positions = {}
+        total_value = Decimal("0")
+        total_funding = Decimal("0")
+
+        for symbol in tracked_symbols:
+            pos = await self._build_asset_position(symbol)
+            positions[symbol] = pos
+            total_value += pos.total_value_usd
+            total_funding += pos.total_funding_earned
+
+        # Get Hyperliquid margin info
+        hl_margin = Decimal("0")
+        if self.hyperliquid:
+            try:
+                hl_balance = await self.hyperliquid.get_balance("USDC")
+                hl_margin = hl_balance
+            except Exception as e:
+                logger.warning("Failed to get HL margin: %s", e)
+
+        snapshot = PortfolioSnapshot(
+            timestamp=now,
+            positions=positions,
+            total_value_usd=total_value,
+            total_funding_earned=total_funding,
+            hyperliquid_margin_usd=hl_margin,
+        )
+
+        self.positions = positions
+        logger.info(
+            "Portfolio refreshed: %d assets, $%s total value",
+            len(positions), total_value,
+        )
+        return snapshot
+
+    async def _build_asset_position(self, symbol: str) -> AssetPosition:
+        """Build a consolidated AssetPosition for a single asset.
+
+        Args:
+            symbol: Asset symbol (e.g. 'BTC').
+
+        Returns:
+            AssetPosition with data from both exchanges.
+        """
+        spot_qty = Decimal("0")
+        spot_value = Decimal("0")
+        perp_size = Decimal("0")
+        perp_notional = Decimal("0")
+        perp_pnl = Decimal("0")
+
+        # Spot side (Coinbase)
+        if self.coinbase:
+            try:
+                spot_qty = await self.coinbase.get_balance(symbol)
+                if spot_qty > 0:
+                    spot_price = await self.coinbase.get_price(f"{symbol}/USD")
+                    spot_value = spot_qty * spot_price
+            except Exception as e:
+                logger.warning("Failed to get Coinbase %s position: %s", symbol, e)
+
+        # Perp side (Hyperliquid)
+        if self.hyperliquid:
+            try:
+                perp_pos = await self.hyperliquid.get_position(symbol)
+                perp_size = perp_pos.get("size", Decimal("0"))
+                perp_notional = abs(perp_pos.get("notional", Decimal("0")))
+                perp_pnl = perp_pos.get("unrealizedPnl", Decimal("0"))
+            except Exception as e:
+                logger.warning("Failed to get Hyperliquid %s position: %s", symbol, e)
+
+        # Net delta: spot value + perp (negative if short)
+        perp_direction = Decimal("-1") if perp_size < 0 else Decimal("1")
+        if perp_size == 0:
+            perp_direction = Decimal("0")
+        net_delta = spot_value + (perp_notional * perp_direction)
+
+        # Cumulative funding (carry forward from previous snapshots)
+        funding = self._cumulative_funding.get(symbol, Decimal("0"))
+
+        # Total value = spot + perp unrealized PnL + funding
+        total_value = spot_value + perp_pnl + funding
+
+        return AssetPosition(
+            symbol=symbol,
+            spot_quantity=spot_qty,
+            spot_value_usd=spot_value,
+            perp_size=perp_size,
+            perp_notional_usd=perp_notional,
+            perp_unrealized_pnl=perp_pnl,
+            total_funding_earned=funding,
+            net_delta_usd=net_delta,
+            total_value_usd=total_value,
+        )
 
     async def save_snapshot(self, snapshot: PortfolioSnapshot) -> None:
         """Persist a portfolio snapshot to disk.
@@ -95,12 +258,31 @@ class PositionTracker:
         Args:
             snapshot: The snapshot to save.
         """
-        raise NotImplementedError
+        filename = f"snapshot_{snapshot.timestamp.strftime('%Y%m%d_%H%M%S')}.json"
+        filepath = self._positions_dir / filename
 
-    async def load_latest_snapshot(self) -> PortfolioSnapshot:
+        data = _snapshot_to_dict(snapshot)
+        filepath.write_text(json.dumps(data, indent=2))
+        logger.info("Snapshot saved: %s", filepath)
+
+    async def load_latest_snapshot(self) -> Optional[PortfolioSnapshot]:
         """Load the most recent persisted snapshot.
 
         Returns:
-            Most recent PortfolioSnapshot, or empty if none exists.
+            Most recent PortfolioSnapshot, or None if none exists.
         """
-        raise NotImplementedError
+        snapshots = sorted(self._positions_dir.glob("snapshot_*.json"))
+        if not snapshots:
+            logger.info("No existing snapshots found")
+            return None
+
+        latest = snapshots[-1]
+        data = json.loads(latest.read_text())
+        snapshot = _dict_to_snapshot(data)
+        logger.info("Loaded snapshot from %s", latest.name)
+
+        # Restore cumulative funding from snapshot
+        for sym, pos in snapshot.positions.items():
+            self._cumulative_funding[sym] = pos.total_funding_earned
+
+        return snapshot
