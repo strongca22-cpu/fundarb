@@ -11,7 +11,7 @@ exchanges:
   coinbase:
     api_key: ${COINBASE_API_KEY}
     api_secret: ${COINBASE_API_SECRET}
-    sandbox: true
+    sandbox: false  # CCXT coinbase has no sandbox; dry_run=True prevents trades
 
   hyperliquid:
     api_key: ${HYPERLIQUID_API_KEY}
@@ -96,7 +96,7 @@ monitoring:
       bot_token: ${TELEGRAM_BOT_TOKEN}
       chat_id: ${TELEGRAM_CHAT_ID}
     discord:
-      enabled: false
+      enabled: true
       webhook_url: ${DISCORD_WEBHOOK_URL}
 
   # What to alert on
@@ -128,3 +128,43 @@ data:
 contributions:
   monthly_amount_usd: 200
   # Split follows portfolio allocations and hedge_ratio
+
+# ---------------------------------------------------------------------------
+# JLP Delta-Neutral Hedge Strategy (Solana: Jupiter + Drift)
+# ---------------------------------------------------------------------------
+jlp_strategy:
+  enabled: true
+
+  # Solana connection
+  solana_rpc: ${HELIUS_RPC_URL}
+  solana_wallet: ${SOLANA_PRIVATE_KEY}
+
+  # JLP token configuration
+  jlp:
+    token_mint: "27G8MtK7VtTcCHkpASjSDdkWWYfoqT6ggEuKidVJidD4"
+    # Current JLP composition (update periodically from Jupiter UI)
+    composition:
+      SOL: 0.45
+      ETH: 0.10
+      BTC: 0.10
+      USDC: 0.26
+      USDT: 0.09
+
+  # Drift perp markets for hedging
+  drift:
+    markets:
+      - {symbol: SOL-PERP, market_index: 0}
+      - {symbol: BTC-PERP, market_index: 1}
+      - {symbol: ETH-PERP, market_index: 2}
+
+  # Hedge parameters
+  hedge:
+    target_hedge_pct: 1.0        # Hedge 100% of crypto exposure
+    drift_threshold_pct: 0.05    # Rebalance when any asset drifts >5%
+    check_interval_seconds: 300  # Check every 5 minutes
+
+  # JLP-specific risk limits
+  risk:
+    max_leverage: 3.0            # Drift leverage limit
+    min_margin_ratio: 0.20       # 20% minimum margin
+    max_net_delta_pct: 0.05      # Alert if net delta > 5% of JLP value

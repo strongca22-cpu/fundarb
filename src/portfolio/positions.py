@@ -6,10 +6,11 @@ Purpose:
     Maintains a unified view of all positions across exchanges.
     Aggregates spot (Coinbase) and perp (Hyperliquid) positions
     into a single portfolio state with per-asset breakdowns.
+    Also tracks JLP + Drift hedge positions via JLPPositionTracker.
 
 Author: AI-Generated
 Created: 2026-02-03
-Modified: 2026-02-03
+Modified: 2026-02-04
 
 Dependencies:
     - asyncio
@@ -19,10 +20,13 @@ Notes:
     - Persists snapshots to data/positions/ for recovery
     - Tracks both hedged and unhedged components per asset
     - Calculates net delta and PnL per asset and total
+    - JLPPositionTracker polls JLP balance and Drift shorts
 
 Data Sources:
     - Coinbase: spot balances
     - Hyperliquid: perp positions, margin, funding accrued
+    - Jupiter/Solana RPC: JLP token balance
+    - Drift: perp positions, margin, leverage
     - Output: data/positions/
 """
 
@@ -286,3 +290,113 @@ class PositionTracker:
             self._cumulative_funding[sym] = pos.total_funding_earned
 
         return snapshot
+
+
+# ---------------------------------------------------------------------------
+# JLP Position Tracker
+# ---------------------------------------------------------------------------
+
+@dataclass
+class JLPSnapshot:
+    """Point-in-time snapshot of JLP + Drift hedge position."""
+
+    timestamp: datetime
+    jlp_balance: Decimal = Decimal("0")
+    jlp_value_usd: Decimal = Decimal("0")
+    jlp_price: Decimal = Decimal("0")
+    crypto_exposures: dict = field(default_factory=dict)   # {SOL: $val, ...}
+    drift_shorts: dict = field(default_factory=dict)       # {SOL: $notional, ...}
+    hedge_ratios: dict = field(default_factory=dict)       # {SOL: 0.98, ...}
+    net_deltas: dict = field(default_factory=dict)         # {SOL: $50, ...}
+    drift_margin_usd: Decimal = Decimal("0")
+    drift_leverage: Decimal = Decimal("0")
+
+
+def _jlp_snapshot_to_dict(snapshot: JLPSnapshot) -> dict:
+    """Convert a JLPSnapshot to a JSON-serializable dict."""
+    return {
+        "timestamp": snapshot.timestamp.isoformat(),
+        "jlp_balance": str(snapshot.jlp_balance),
+        "jlp_value_usd": str(snapshot.jlp_value_usd),
+        "jlp_price": str(snapshot.jlp_price),
+        "crypto_exposures": {k: str(v) for k, v in snapshot.crypto_exposures.items()},
+        "drift_shorts": {k: str(v) for k, v in snapshot.drift_shorts.items()},
+        "hedge_ratios": {k: str(v) for k, v in snapshot.hedge_ratios.items()},
+        "net_deltas": {k: str(v) for k, v in snapshot.net_deltas.items()},
+        "drift_margin_usd": str(snapshot.drift_margin_usd),
+        "drift_leverage": str(snapshot.drift_leverage),
+    }
+
+
+class JLPPositionTracker:
+    """Tracks JLP + Drift hedge positions and persists snapshots.
+
+    Responsibilities:
+        - Poll JLP balance and Drift positions via JLPHedgeManager
+        - Build JLPSnapshot with full hedge breakdown
+        - Persist snapshots for recovery and reporting
+    """
+
+    def __init__(self, config: dict, jlp_hedge_manager=None):
+        """Initialize JLP position tracker.
+
+        Args:
+            config: Parsed settings.yaml config dict.
+            jlp_hedge_manager: JLPHedgeManager instance.
+        """
+        self.config = config
+        self.jlp_hedge_manager = jlp_hedge_manager
+        self.latest_snapshot: Optional[JLPSnapshot] = None
+        self._positions_dir = Path(config.get("data", {}).get("positions_dir", "data/positions"))
+        self._positions_dir.mkdir(parents=True, exist_ok=True)
+
+    async def refresh(self, jlp_price_override: Optional[Decimal] = None) -> JLPSnapshot:
+        """Refresh JLP positions and return snapshot.
+
+        Args:
+            jlp_price_override: Optional manual JLP price.
+
+        Returns:
+            Current JLPSnapshot.
+        """
+        now = datetime.utcnow()
+
+        if not self.jlp_hedge_manager:
+            self.latest_snapshot = JLPSnapshot(timestamp=now)
+            return self.latest_snapshot
+
+        status = await self.jlp_hedge_manager.get_status(jlp_price_override)
+        jlp_pos = await self.jlp_hedge_manager.jlp_tracker.get_position(jlp_price_override)
+
+        snapshot = JLPSnapshot(
+            timestamp=now,
+            jlp_balance=jlp_pos.balance,
+            jlp_value_usd=jlp_pos.value_usd,
+            jlp_price=jlp_pos.jlp_price,
+            crypto_exposures=status.crypto_exposures,
+            drift_shorts=status.drift_shorts,
+            hedge_ratios=status.hedge_ratios,
+            net_deltas=status.net_deltas,
+            drift_margin_usd=status.drift_margin_usd,
+            drift_leverage=status.drift_leverage,
+        )
+
+        self.latest_snapshot = snapshot
+        logger.info(
+            "JLP snapshot: balance=%s, value=$%s, leverage=%sx",
+            snapshot.jlp_balance, snapshot.jlp_value_usd, snapshot.drift_leverage,
+        )
+        return snapshot
+
+    async def save_snapshot(self, snapshot: JLPSnapshot) -> None:
+        """Persist a JLP snapshot to disk.
+
+        Args:
+            snapshot: The snapshot to save.
+        """
+        filename = f"jlp_snapshot_{snapshot.timestamp.strftime('%Y%m%d_%H%M%S')}.json"
+        filepath = self._positions_dir / filename
+
+        data = _jlp_snapshot_to_dict(snapshot)
+        filepath.write_text(json.dumps(data, indent=2))
+        logger.info("JLP snapshot saved: %s", filepath)

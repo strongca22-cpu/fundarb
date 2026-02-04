@@ -9,7 +9,7 @@ Purpose:
 
 Author: AI-Generated
 Created: 2026-02-03
-Modified: 2026-02-03
+Modified: 2026-02-04
 
 Dependencies:
     - pyyaml
@@ -37,18 +37,23 @@ from pathlib import Path
 
 # Third-party imports
 import yaml
+from dotenv import load_dotenv
+
+load_dotenv()
 
 # Local imports
 from src.exchanges.coinbase import CoinbaseClient
 from src.exchanges.hyperliquid import HyperliquidClient
 from src.strategy.funding import FundingMonitor
-from src.strategy.hedge import HedgeManager
+from src.strategy.hedge import HedgeManager, JLPHedgeManager
 from src.strategy.rebalance import Rebalancer
-from src.portfolio.positions import PositionTracker
+from src.portfolio.positions import PositionTracker, JLPPositionTracker
 from src.portfolio.allocation import AllocationManager
 from src.portfolio.risk import RiskManager, RiskLevel
 from src.monitoring.alerts import AlertManager, Alert, AlertSeverity
 from src.monitoring.dashboard import Dashboard
+from src.exchanges.drift import DriftPerpClient
+from src.exchanges.jupiter import JLPTracker
 
 # Constants
 DEFAULT_CONFIG_PATH = Path("config/settings.yaml")
@@ -162,7 +167,44 @@ async def run(config: dict) -> None:
     risk_manager = RiskManager(config, hyperliquid=hyperliquid, position_tracker=position_tracker)
     rebalancer = Rebalancer(config, allocation_manager=allocation_manager, hedge_manager=hedge_manager)
     alert_manager = AlertManager(config)
-    dashboard = Dashboard(config, position_tracker=position_tracker, funding_monitor=funding_monitor, risk_manager=risk_manager)
+
+    # --- Initialize JLP strategy (if enabled) ---
+    drift_client = None
+    jlp_tracker = None
+    jlp_hedge_manager = None
+    jlp_position_tracker = None
+
+    jlp_enabled = config.get("jlp_strategy", {}).get("enabled", False)
+    if jlp_enabled:
+        jlp_config = config["jlp_strategy"]
+        try:
+            drift_client = DriftPerpClient(jlp_config, dry_run=True)
+            await drift_client.connect()
+            logger.info("Drift client connected for JLP hedging")
+        except Exception as e:
+            logger.warning("Drift connection failed (continuing without JLP): %s", e)
+            drift_client = None
+
+        if drift_client:
+            try:
+                jlp_tracker = JLPTracker(jlp_config, drift_client=drift_client)
+                await jlp_tracker.connect()
+                jlp_hedge_manager = JLPHedgeManager(jlp_config, jlp_tracker=jlp_tracker, drift_client=drift_client)
+                jlp_position_tracker = JLPPositionTracker(config, jlp_hedge_manager=jlp_hedge_manager)
+                logger.info("JLP strategy initialized (monitor mode)")
+            except Exception as e:
+                logger.warning("JLP tracker setup failed: %s", e)
+                jlp_tracker = None
+                jlp_hedge_manager = None
+                jlp_position_tracker = None
+
+    dashboard = Dashboard(
+        config,
+        position_tracker=position_tracker,
+        funding_monitor=funding_monitor,
+        risk_manager=risk_manager,
+        jlp_position_tracker=jlp_position_tracker,
+    )
 
     # --- Restore state ---
     latest_snapshot = await position_tracker.load_latest_snapshot()
@@ -232,6 +274,44 @@ async def run(config: dict) -> None:
                     timestamp=datetime.utcnow(),
                 ))
 
+            # 4b. JLP hedge status and risk
+            if jlp_hedge_manager and jlp_position_tracker:
+                try:
+                    jlp_snapshot = await jlp_position_tracker.refresh()
+
+                    # Check hedge drift
+                    jlp_status = await jlp_hedge_manager.get_status()
+                    if jlp_hedge_manager.needs_adjustment(jlp_status):
+                        adjustments = await jlp_hedge_manager.calculate_adjustments(jlp_status)
+                        adj_details = "; ".join(
+                            f"{a['asset']}: {a['direction']} ${a['notional_usd']:,.2f}"
+                            for a in adjustments
+                        )
+                        await alert_manager.send(Alert(
+                            severity=AlertSeverity.WARNING,
+                            title="JLP Hedge Drift",
+                            message=f"Net delta: ${jlp_status.total_net_delta:,.2f}. Adjustments needed: {adj_details}",
+                            timestamp=datetime.utcnow(),
+                        ))
+
+                    # JLP-specific risk checks
+                    jlp_warnings = await risk_manager.assess_jlp(jlp_position_tracker)
+                    for warning in jlp_warnings:
+                        severity = AlertSeverity.CRITICAL if "CRITICAL" in warning else AlertSeverity.WARNING
+                        await alert_manager.send(Alert(
+                            severity=severity,
+                            title="JLP Risk Alert",
+                            message=warning,
+                            timestamp=datetime.utcnow(),
+                        ))
+
+                    # Save JLP snapshot alongside portfolio snapshot
+                    if (datetime.utcnow() - last_snapshot_time).total_seconds() >= SNAPSHOT_SAVE_INTERVAL:
+                        await jlp_position_tracker.save_snapshot(jlp_snapshot)
+
+                except Exception as e:
+                    logger.error("JLP cycle error: %s", e, exc_info=True)
+
             # 5. Save periodic snapshots
             now = datetime.utcnow()
             if (now - last_snapshot_time).total_seconds() >= SNAPSHOT_SAVE_INTERVAL:
@@ -241,7 +321,7 @@ async def run(config: dict) -> None:
             # 6. Print status
             if cycle_count % 5 == 1:  # Print every 5th cycle
                 report = await dashboard.generate_report()
-                print(report)
+                print(report, flush=True)
 
             # Wait before next cycle
             try:
@@ -269,6 +349,10 @@ async def run(config: dict) -> None:
         await coinbase.disconnect()
     if hyperliquid:
         await hyperliquid.disconnect()
+    if jlp_tracker:
+        await jlp_tracker.disconnect()
+    if drift_client:
+        await drift_client.disconnect()
 
     logger.info("Bot stopped.")
 

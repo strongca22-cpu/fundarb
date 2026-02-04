@@ -1,0 +1,18 @@
+# Funding Rate Arbitrage Bot - Dependencies
+# Install: pip install -r requirements.txt
+
+# Exchange connectivity (CEX via CCXT)
+ccxt>=4.5.0
+
+# Solana / Drift / JLP (DeFi)
+driftpy>=0.7.85
+solana>=0.34.0
+solders>=0.21.0
+anchorpy>=0.20.0
+
+# Config & environment
+pyyaml>=6.0
+python-dotenv>=1.0.0
+
+# Async HTTP (Discord/Telegram alerts, Jupiter API)
+aiohttp>=3.9.0

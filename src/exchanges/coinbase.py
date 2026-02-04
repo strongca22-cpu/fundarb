@@ -71,8 +71,6 @@ class CoinbaseClient(SpotExchange):
             "secret": self.api_secret,
             "enableRateLimit": True,
         }
-        if self.sandbox:
-            config["sandbox"] = True
 
         self._exchange = ccxt_async.coinbase(config)
 

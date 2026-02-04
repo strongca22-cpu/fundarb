@@ -5,21 +5,25 @@ Risk Manager
 Purpose:
     Enforces risk limits and safety checks across the portfolio.
     Monitors leverage, margin ratios, position sizes, and overall
-    exposure to prevent excessive risk.
+    exposure to prevent excessive risk. Includes JLP/Drift-specific
+    risk checks for the delta-neutral hedge strategy.
 
 Author: AI-Generated
 Created: 2026-02-03
-Modified: 2026-02-03
+Modified: 2026-02-04
 
 Notes:
-    - Max leverage: 1.0x (no leverage on perp side)
+    - Max leverage: 1.0x (no leverage on CEX perp side)
     - Min margin ratio: 20% on Hyperliquid
     - Position limits vary by asset (see config)
     - Single asset cannot exceed 70% of portfolio
+    - JLP/Drift: max leverage 3x, min margin 20%, max net delta 5%
 
 Data Sources:
     - Hyperliquid margin data
+    - Drift margin/leverage data
     - Portfolio positions from PositionTracker
+    - JLP positions from JLPPositionTracker
     - Limits from config/settings.yaml
 """
 
@@ -167,6 +171,65 @@ class RiskManager:
             largest_position_pct=largest_pct,
             warnings=warnings,
         )
+
+    async def assess_jlp(self, jlp_position_tracker=None) -> list[str]:
+        """Run JLP/Drift-specific risk checks.
+
+        Args:
+            jlp_position_tracker: JLPPositionTracker with latest snapshot.
+
+        Returns:
+            List of warning strings (empty if all OK).
+        """
+        warnings = []
+        if not jlp_position_tracker or not jlp_position_tracker.latest_snapshot:
+            return warnings
+
+        snap = jlp_position_tracker.latest_snapshot
+
+        # Skip checks if no JLP position exists
+        if snap.jlp_value_usd <= 0:
+            return warnings
+
+        jlp_config = self.config.get("jlp_strategy", {}).get("risk", {})
+        max_drift_leverage = Decimal(str(jlp_config.get("max_leverage", 3.0)))
+        min_drift_margin = Decimal(str(jlp_config.get("min_margin_ratio", 0.20)))
+        max_net_delta_pct = Decimal(str(jlp_config.get("max_net_delta_pct", 0.05)))
+
+        # Drift leverage check
+        if snap.drift_leverage > max_drift_leverage:
+            warnings.append(
+                f"CRITICAL: Drift leverage {snap.drift_leverage:.2f}x exceeds max {max_drift_leverage:.2f}x"
+            )
+
+        # Drift margin ratio check
+        if snap.drift_margin_usd > 0:
+            total_short = sum(snap.drift_shorts.values())
+            if total_short > 0:
+                margin_ratio = snap.drift_margin_usd / total_short
+                if margin_ratio < min_drift_margin:
+                    warnings.append(
+                        f"CRITICAL: Drift margin ratio {margin_ratio:.1%} below minimum {min_drift_margin:.1%}"
+                    )
+
+        # Per-asset hedge drift check (>10% = WARNING)
+        for asset, ratio in snap.hedge_ratios.items():
+            drift = abs(ratio - Decimal("1.0"))
+            if drift > Decimal("0.10"):
+                warnings.append(
+                    f"WARNING: {asset} hedge ratio {ratio:.1%} (10%+ drift from target)"
+                )
+
+        # Total net delta check
+        if snap.jlp_value_usd > 0:
+            total_abs_delta = sum(abs(d) for d in snap.net_deltas.values())
+            delta_pct = total_abs_delta / snap.jlp_value_usd
+            if delta_pct > max_net_delta_pct:
+                warnings.append(
+                    f"WARNING: Net delta ${total_abs_delta:,.2f} = {delta_pct:.1%} of JLP value (>{max_net_delta_pct:.1%} threshold)"
+                )
+
+        return warnings
 
     def check_trade(self, symbol: str, notional_usd: Decimal) -> tuple[bool, str]:
         """Pre-trade risk check.
